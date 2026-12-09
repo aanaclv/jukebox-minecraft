@@ -1,0 +1,440 @@
+/*
+  Jukebox do Minecraft
+  --------------------
+  Arduino Uno + tela 16x2 I2C + 3 botões + buzzer passivo.
+
+  Ligações (iguais ao esquema do PDF):
+    D2  -> botão ANTERIOR      (INPUT_PULLUP, LOW = apertado)
+    D3  -> botão TOCAR/PAUSAR  (INPUT_PULLUP, LOW = apertado)
+    D4  -> botão PRÓXIMA       (INPUT_PULLUP, LOW = apertado)
+    D8  -> resistor 100 ohm -> potenciômetro -> buzzer passivo
+    A4  -> SDA da tela
+    A5  -> SCL da tela
+
+  O volume é analógico (potenciômetro em série com o buzzer).
+  O Arduino não lê o volume. Por isso não há código de volume.
+
+  Biblioteca necessária (Gerenciador de Bibliotecas da IDE):
+    "LiquidCrystal I2C" (de Frank de Brabander)
+*/
+
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <avr/pgmspace.h>
+
+// ---------- Pinos ----------
+const uint8_t PIN_ANTERIOR = 2;
+const uint8_t PIN_PLAY     = 3;
+const uint8_t PIN_PROXIMA  = 4;
+const uint8_t PIN_BUZZER   = 8;
+
+// ---------- Ajustes ----------
+const unsigned long TEMPO_DEBOUNCE = 30;  // ms
+const uint8_t NOTAS_PARA_REINICIAR = 8;   // "Anterior" reinicia a música se já passaram tantas notas
+
+// ---------- Frequências das notas (Hz) ----------
+#define REST 0
+#define NOTE_AS3 233
+#define NOTE_B3  247
+#define NOTE_C4  262
+#define NOTE_D4  294
+#define NOTE_E4  330
+#define NOTE_F4  349
+#define NOTE_FS4 370
+#define NOTE_GS4 415
+#define NOTE_G4  392
+#define NOTE_A4  440
+#define NOTE_AS4 466
+#define NOTE_B4  494
+#define NOTE_C5  523
+#define NOTE_D5  587
+#define NOTE_DS5 622
+#define NOTE_E5  659
+#define NOTE_F5  698
+#define NOTE_G5  784
+#define NOTE_A5  880
+#define NOTE_CS5 554
+
+// ---------- Músicas ----------
+// Cada nota: {frequência, duração}.
+// A duração conta em "semicolcheias": 2 = colcheia, 4 = semínima, 8 = mínima.
+// Para criar uma música nova: copie um bloco, mude as notas e adicione na tabela "musicas".
+struct Nota {
+  uint16_t freq;
+  uint8_t dur;
+};
+
+// Texto que aparece na tela quando a música chega numa certa nota.
+struct Verso {
+  uint16_t nota;        // número da nota (começa em 0) em que o texto entra
+  const char* txt;      // texto na memória de programa (PROGMEM), até 16 letras
+};
+
+struct Musica {
+  const char* nome;     // texto na memória de programa (PROGMEM)
+  const Nota* notas;    // notas na memória de programa (PROGMEM)
+  uint16_t total;       // quantidade de notas
+  uint8_t bpm;          // andamento
+  const Verso* letra;   // opcional: textos sincronizados (0 = sem texto)
+  uint8_t totalVersos;  // opcional: quantidade de textos
+};
+
+// Estado de um botão (usado no debounce).
+// Fica aqui no alto, antes de qualquer função, para a IDE achar o tipo.
+struct Botao {
+  uint8_t pino;
+  bool estavel;
+  bool leitura;
+  unsigned long mudou;
+};
+
+// 1) Ode à Alegria (Beethoven)
+const char NOME_ODE[] PROGMEM = "Ode a Alegria";
+const Nota ODE[] PROGMEM = {
+  {NOTE_E4,4},{NOTE_E4,4},{NOTE_F4,4},{NOTE_G4,4},
+  {NOTE_G4,4},{NOTE_F4,4},{NOTE_E4,4},{NOTE_D4,4},
+  {NOTE_C4,4},{NOTE_C4,4},{NOTE_D4,4},{NOTE_E4,4},
+  {NOTE_E4,6},{NOTE_D4,2},{NOTE_D4,8},
+  {NOTE_E4,4},{NOTE_E4,4},{NOTE_F4,4},{NOTE_G4,4},
+  {NOTE_G4,4},{NOTE_F4,4},{NOTE_E4,4},{NOTE_D4,4},
+  {NOTE_C4,4},{NOTE_C4,4},{NOTE_D4,4},{NOTE_E4,4},
+  {NOTE_D4,6},{NOTE_C4,2},{NOTE_C4,8},
+  {REST,4}
+};
+
+// 2) Brilha Brilha Estrelinha (tradicional)
+const char NOME_ESTRELA[] PROGMEM = "Estrelinha";
+const Nota ESTRELA[] PROGMEM = {
+  {NOTE_C4,4},{NOTE_C4,4},{NOTE_G4,4},{NOTE_G4,4},
+  {NOTE_A4,4},{NOTE_A4,4},{NOTE_G4,8},
+  {NOTE_F4,4},{NOTE_F4,4},{NOTE_E4,4},{NOTE_E4,4},
+  {NOTE_D4,4},{NOTE_D4,4},{NOTE_C4,8},
+  {NOTE_G4,4},{NOTE_G4,4},{NOTE_F4,4},{NOTE_F4,4},
+  {NOTE_E4,4},{NOTE_E4,4},{NOTE_D4,8},
+  {NOTE_G4,4},{NOTE_G4,4},{NOTE_F4,4},{NOTE_F4,4},
+  {NOTE_E4,4},{NOTE_E4,4},{NOTE_D4,8},
+  {NOTE_C4,4},{NOTE_C4,4},{NOTE_G4,4},{NOTE_G4,4},
+  {NOTE_A4,4},{NOTE_A4,4},{NOTE_G4,8},
+  {NOTE_F4,4},{NOTE_F4,4},{NOTE_E4,4},{NOTE_E4,4},
+  {NOTE_D4,4},{NOTE_D4,4},{NOTE_C4,8},
+  {REST,4}
+};
+
+// 3) Parabéns pra Você
+const char NOME_PARABENS[] PROGMEM = "Parabens pra Voce";
+const Nota PARABENS[] PROGMEM = {
+  {NOTE_G4,3},{NOTE_G4,1},{NOTE_A4,4},{NOTE_G4,4},{NOTE_C5,4},{NOTE_B4,8},
+  {NOTE_G4,3},{NOTE_G4,1},{NOTE_A4,4},{NOTE_G4,4},{NOTE_D5,4},{NOTE_C5,8},
+  {NOTE_G4,3},{NOTE_G4,1},{NOTE_G5,4},{NOTE_E5,4},{NOTE_C5,4},{NOTE_B4,4},{NOTE_A4,8},
+  {NOTE_F5,3},{NOTE_F5,1},{NOTE_E5,4},{NOTE_C5,4},{NOTE_D5,4},{NOTE_C5,8},
+  {REST,4}
+};
+
+// 4) Para Elise (começo, Beethoven)
+const char NOME_ELISE[] PROGMEM = "Para Elise";
+const Nota ELISE[] PROGMEM = {
+  {NOTE_E5,2},{NOTE_DS5,2},{NOTE_E5,2},{NOTE_DS5,2},{NOTE_E5,2},{NOTE_B4,2},{NOTE_D5,2},{NOTE_C5,2},
+  {NOTE_A4,6},{REST,2},{NOTE_C4,2},{NOTE_E4,2},{NOTE_A4,2},
+  {NOTE_B4,6},{REST,2},{NOTE_E4,2},{NOTE_GS4,2},{NOTE_B4,2},
+  {NOTE_C5,6},{REST,2},{NOTE_E4,2},
+  {NOTE_E5,2},{NOTE_DS5,2},{NOTE_E5,2},{NOTE_DS5,2},{NOTE_E5,2},{NOTE_B4,2},{NOTE_D5,2},{NOTE_C5,2},
+  {NOTE_A4,6},{REST,2},{NOTE_C4,2},{NOTE_E4,2},{NOTE_A4,2},
+  {NOTE_B4,6},{REST,2},{NOTE_E4,2},{NOTE_C5,2},{NOTE_B4,2},
+  {NOTE_A4,8},{REST,4}
+};
+
+// Tabela de músicas. Para adicionar uma, inclua uma linha aqui.
+const char NOME_SWEDEN[] PROGMEM = "Sweden";
+const Nota SWEDEN[] PROGMEM = {
+  // Frase 1 (tema principal)
+  {NOTE_E4, 4}, {NOTE_G4, 4}, {NOTE_B4, 4}, {NOTE_A4, 4},
+  {NOTE_G4, 4}, {NOTE_E4, 4}, {NOTE_D4, 4}, {NOTE_E4, 8},
+
+  // Frase 2 (variação)
+  {NOTE_G4, 4}, {NOTE_B4, 4}, {NOTE_A4, 4}, {NOTE_G4, 4},
+  {NOTE_E4, 4}, {NOTE_D4, 4}, {NOTE_E4, 8},
+
+  // Frase 3 (um pouco mais aguda)
+  {NOTE_B4, 4}, {NOTE_D5, 4}, {NOTE_CS5, 4}, {NOTE_B4, 4},
+  {NOTE_A4, 4}, {NOTE_G4, 4}, {NOTE_E4, 8},
+
+  // Frase 4 (resolução)
+  {NOTE_A4, 4}, {NOTE_G4, 4}, {NOTE_E4, 4}, {NOTE_D4, 4},
+  {NOTE_E4, 8}
+};
+
+const char NOME_MARIO[] PROGMEM = "Super Mario Bros";
+const Nota MARIO[] PROGMEM = {
+  // Frase 1 (o "plim-plim" classico)
+  {NOTE_E5, 2}, {NOTE_E5, 2}, {REST, 2}, {NOTE_E5, 2},
+  {REST, 2}, {NOTE_C5, 2}, {NOTE_E5, 2}, {REST, 2},
+  {NOTE_G5, 4}, {REST, 4},
+
+  // Frase 2
+  {NOTE_G4, 2}, {REST, 4}, {NOTE_C5, 4},
+  {NOTE_G4, 2}, {REST, 4}, {NOTE_E4, 4},
+
+  // Frase 3
+  {NOTE_A4, 4}, {NOTE_B4, 4}, {NOTE_AS4, 2}, {NOTE_A4, 4},
+  {NOTE_G4, 2}, {NOTE_E5, 2}, {NOTE_G5, 2}, {NOTE_A5, 4},
+
+  // Frase 4 (resolucao)
+  {NOTE_F5, 2}, {NOTE_G5, 2}, {REST, 2}, {NOTE_E5, 4},
+  {NOTE_C5, 2}, {NOTE_D5, 2}, {NOTE_B4, 4}, {REST, 4}
+};
+
+const char NOME_MEGALOVANIA[] PROGMEM = "Megalovania";
+const Nota MEGALOVANIA[] PROGMEM = {
+  // Frase principal (riff de abertura)
+  {NOTE_D4, 2}, {NOTE_D4, 2}, {NOTE_D5, 4}, {REST, 2},
+  {NOTE_A4, 6}, {REST, 2}, {NOTE_GS4, 2}, {REST, 2},
+  {NOTE_G4, 4}, {REST, 2}, {NOTE_F4, 4}, {REST, 2},
+  {NOTE_D4, 2}, {NOTE_F4, 2}, {NOTE_G4, 2},
+
+  // Segunda parte (variacao)
+  {NOTE_C4, 1}, {NOTE_C4, 1}, {NOTE_D5, 4}, {REST, 2},
+  {NOTE_A4, 6}, {REST, 2}, {NOTE_GS4, 2}, {REST, 2},
+  {NOTE_G4, 4}, {REST, 2}, {NOTE_F4, 4}, {REST, 2},
+  {NOTE_D4, 2}, {NOTE_F4, 2}, {NOTE_G4, 2},
+
+  // Terceira parte (aumenta a tensao)
+  {NOTE_B3, 2}, {NOTE_B3, 2}, {NOTE_D5, 4}, {REST, 2},
+  {NOTE_A4, 6}, {REST, 2}, {NOTE_GS4, 2}, {REST, 2},
+  {NOTE_G4, 4}, {REST, 2}, {NOTE_F4, 4}, {REST, 2},
+  {NOTE_D4, 2}, {NOTE_F4, 2}, {NOTE_G4, 2},
+
+  // Quarta parte (resolucao para o loop)
+  {NOTE_AS3, 1}, {NOTE_AS3, 1}, {NOTE_D5, 4}, {REST, 2},
+  {NOTE_A4, 6}, {REST, 2}, {NOTE_GS4, 2}, {REST, 2},
+  {NOTE_G4, 4}, {REST, 2}, {NOTE_F4, 4}, {REST, 2},
+  {NOTE_D4, 2}, {NOTE_F4, 2}, {NOTE_G4, 2}
+};
+
+const char NOME_RISK[] PROGMEM = "Risk";
+const Nota RISK[] PROGMEM = {
+  // frase 1
+  {NOTE_FS4, 4}, {NOTE_GS4, 4}, {NOTE_A4, 6}, {NOTE_B4, 4}, {NOTE_CS5, 8},
+  {REST, 6},
+
+  // frase 2
+  {NOTE_FS4, 4}, {NOTE_GS4, 4}, {NOTE_A4, 6}, {NOTE_B4, 4}, {NOTE_CS5, 8},
+  {REST, 6},
+
+  // frase 3
+  {NOTE_FS4, 4}, {NOTE_GS4, 4}, {NOTE_A4, 6}, {NOTE_B4, 10},
+  {REST, 8}
+};
+
+// === TEXTO DA TELA DO RISK ===========================================
+// Cole aqui o texto que voces tem licenca para usar (ate 16 letras por
+// linha, sem acentos). Cada Verso diz em qual nota o texto entra.
+// Para trocar o momento, mude o numero da nota; para ter mais linhas,
+// copie uma linha de VERSOS_RISK e crie outra constante VR3, VR4...
+const char VR0[] PROGMEM = "(texto 1)";
+const char VR1[] PROGMEM = "(texto 2)";
+const char VR2[] PROGMEM = "(texto 3)";
+const Verso VERSOS_RISK[] PROGMEM = {
+  {0,  VR0},    // entra na nota 0  (inicio da frase 1)
+  {6,  VR1},    // entra na nota 6  (inicio da frase 2)
+  {12, VR2},    // entra na nota 12 (inicio da frase 3)
+};
+// =====================================================================
+
+const Musica musicas[] = {
+  { NOME_ODE,      ODE,      sizeof(ODE)      / sizeof(Nota), 120 },
+  { NOME_ESTRELA,  ESTRELA,  sizeof(ESTRELA)  / sizeof(Nota), 110 },
+  { NOME_PARABENS, PARABENS, sizeof(PARABENS) / sizeof(Nota), 110 },
+  { NOME_ELISE,    ELISE,    sizeof(ELISE)    / sizeof(Nota), 130 },
+  { NOME_SWEDEN,   SWEDEN,   sizeof(SWEDEN)   / sizeof(Nota), 80 },
+  { NOME_MARIO,    MARIO,    sizeof(MARIO)    / sizeof(Nota), 180 },
+  { NOME_MEGALOVANIA, MEGALOVANIA, sizeof(MEGALOVANIA) / sizeof(Nota), 140 },
+  { NOME_RISK, RISK, sizeof(RISK) / sizeof(Nota), 70,
+    VERSOS_RISK, sizeof(VERSOS_RISK) / sizeof(Verso) },
+};
+const uint8_t TOTAL_MUSICAS = sizeof(musicas) / sizeof(Musica);
+
+// ---------- Tela ----------
+LiquidCrystal_I2C* lcd;
+
+// Procura a tela no endereço 0x27 ou 0x3F.
+uint8_t acharTela() {
+  const uint8_t enderecos[] = {0x27, 0x3F};
+  for (uint8_t i = 0; i < 2; i++) {
+    Wire.beginTransmission(enderecos[i]);
+    if (Wire.endTransmission() == 0) return enderecos[i];
+  }
+  return 0x27;  // padrão, se não achar
+}
+
+// ---------- Botões com debounce ----------
+Botao btnAnterior = {PIN_ANTERIOR, HIGH, HIGH, 0};
+Botao btnPlay     = {PIN_PLAY,     HIGH, HIGH, 0};
+Botao btnProxima  = {PIN_PROXIMA,  HIGH, HIGH, 0};
+
+// Devolve true uma vez a cada aperto.
+bool apertou(Botao &b) {
+  bool agora = digitalRead(b.pino);
+  if (agora != b.leitura) {
+    b.leitura = agora;
+    b.mudou = millis();
+  }
+  if ((millis() - b.mudou) > TEMPO_DEBOUNCE && agora != b.estavel) {
+    b.estavel = agora;
+    if (agora == LOW) return true;
+  }
+  return false;
+}
+
+// ---------- Estado do player ----------
+uint8_t musicaAtual = 0;
+uint16_t notaAtual = 0;
+bool tocando = false;
+bool emSilencio = false;        // pausa curta entre notas
+unsigned long inicioNota = 0;
+unsigned long duracaoNota = 0;
+
+// ---------- Tela: mostra nome (ou texto) e estado ----------
+int8_t versoMostrado = -2;
+
+// Devolve o índice do texto que vale agora, ou -1 se ainda não chegou ao primeiro.
+int8_t versoAtual() {
+  const Musica &m = musicas[musicaAtual];
+  int8_t atual = -1;
+  for (uint8_t i = 0; i < m.totalVersos; i++) {
+    Verso v;
+    memcpy_P(&v, &m.letra[i], sizeof(Verso));
+    if (v.nota <= notaAtual) atual = i; else break;
+  }
+  return atual;
+}
+
+void mostrarTela() {
+  char nome[17];
+  strncpy_P(nome, (PGM_P)musicas[musicaAtual].nome, 16);
+  nome[16] = '\0';
+
+  // Se a música tem texto sincronizado, ele ocupa a linha 1
+  versoMostrado = -1;
+  if (musicas[musicaAtual].letra != 0) {
+    versoMostrado = versoAtual();
+    if (versoMostrado >= 0) {
+      Verso v;
+      memcpy_P(&v, &musicas[musicaAtual].letra[versoMostrado], sizeof(Verso));
+      strncpy_P(nome, (PGM_P)v.txt, 16);
+      nome[16] = '\0';
+    }
+  }
+
+  // Linha 1: nome da música (completa com espaços para apagar sobras)
+  lcd->setCursor(0, 0);
+  lcd->print(nome);
+  for (uint8_t i = strlen(nome); i < 16; i++) lcd->print(' ');
+
+  // Linha 2: estado e número da música
+  char linha[17];
+  snprintf(linha, sizeof(linha), "%-9s %u/%u",
+           tocando ? "Tocando" : "Pausado",
+           musicaAtual + 1, TOTAL_MUSICAS);
+  lcd->setCursor(0, 1);
+  lcd->print(linha);
+  for (uint8_t i = strlen(linha); i < 16; i++) lcd->print(' ');
+}
+
+// ---------- Som ----------
+void tocarNotaAtual() {
+  Nota n;
+  memcpy_P(&n, &musicas[musicaAtual].notas[notaAtual], sizeof(Nota));
+
+  // Uma semicolcheia dura 15000 / bpm milissegundos.
+  duracaoNota = (unsigned long)n.dur * (15000UL / musicas[musicaAtual].bpm);
+  inicioNota = millis();
+  emSilencio = false;
+
+  if (n.freq > 0) tone(PIN_BUZZER, n.freq);
+  else noTone(PIN_BUZZER);
+}
+
+void irParaMusica(uint8_t nova) {
+  musicaAtual = nova % TOTAL_MUSICAS;
+  notaAtual = 0;
+  noTone(PIN_BUZZER);
+  if (tocando) tocarNotaAtual();
+  mostrarTela();
+}
+
+void proximaMusica() {
+  irParaMusica(musicaAtual + 1);
+}
+
+void musicaAnterior() {
+  // Se a música já avançou, reinicia. Se acabou de começar, volta uma música.
+  if (notaAtual > NOTAS_PARA_REINICIAR) {
+    irParaMusica(musicaAtual);
+  } else {
+    irParaMusica((musicaAtual + TOTAL_MUSICAS - 1) % TOTAL_MUSICAS);
+  }
+}
+
+void tocarOuPausar() {
+  tocando = !tocando;
+  if (tocando) tocarNotaAtual();
+  else noTone(PIN_BUZZER);
+  mostrarTela();
+}
+
+// Roda a cada volta do loop. Não trava o programa: os botões respondem sempre.
+void atualizarSom() {
+  if (!tocando) return;
+
+  unsigned long passou = millis() - inicioNota;
+
+  // Nos últimos 10% da nota, faz uma pausa curta para separar as notas.
+  if (!emSilencio && passou >= (duracaoNota * 9UL) / 10UL) {
+    noTone(PIN_BUZZER);
+    emSilencio = true;
+  }
+
+  // Fim da nota: vai para a próxima.
+  if (passou >= duracaoNota) {
+    notaAtual++;
+    if (notaAtual >= musicas[musicaAtual].total) {
+      proximaMusica();   // fim da música: toca a seguinte
+    } else {
+      tocarNotaAtual();
+      // Troca o texto da tela só quando ele muda
+      if (musicas[musicaAtual].letra != 0 && versoAtual() != versoMostrado) {
+        mostrarTela();
+      }
+    }
+  }
+}
+
+// ---------- Programa ----------
+void setup() {
+  pinMode(PIN_ANTERIOR, INPUT_PULLUP);
+  pinMode(PIN_PLAY, INPUT_PULLUP);
+  pinMode(PIN_PROXIMA, INPUT_PULLUP);
+  pinMode(PIN_BUZZER, OUTPUT);
+
+  Wire.begin();
+  lcd = new LiquidCrystal_I2C(acharTela(), 16, 2);
+  lcd->init();
+  lcd->backlight();
+
+  lcd->setCursor(0, 0);
+  lcd->print("Jukebox");
+  lcd->setCursor(0, 1);
+  lcd->print("Minecraft");
+  delay(1500);
+  lcd->clear();
+
+  mostrarTela();  // começa pausado na música 1
+}
+
+void loop() {
+  if (apertou(btnPlay))     tocarOuPausar();
+  if (apertou(btnProxima))  proximaMusica();
+  if (apertou(btnAnterior)) musicaAnterior();
+
+  atualizarSom();
+}
